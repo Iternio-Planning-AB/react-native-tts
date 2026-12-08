@@ -41,6 +41,13 @@ public class TextToSpeechModule extends ReactContextBaseJavaModule {
     private boolean ducking = false;
     private final AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest = null;
+    /**
+     * Utterances queued with the engine that haven't ended yet. Focus is only given back when the
+     * last one ends: utterances are queued (QUEUE_ADD), so the first one ending must not un-duck
+     * the others' audio. Guarded by `focusLock`, as the engine calls back on its own threads.
+     */
+    private int pendingUtterances = 0;
+    private final Object focusLock = new Object();
 
     private final AudioAttributes audioAttributes;
 
@@ -78,28 +85,19 @@ public class TextToSpeechModule extends ReactContextBaseJavaModule {
 
                 @Override
                 public void onDone(String utteranceId) {
-                    if(ducking) {
-                        audioManager.abandonAudioFocusRequest(audioFocusRequest);
-                        audioFocusRequest = null;
-                    }
+                    utteranceEnded();
                     sendEvent("tts-finish", utteranceId);
                 }
 
                 @Override
                 public void onError(String utteranceId) {
-                    if(ducking) {
-                        audioManager.abandonAudioFocusRequest(audioFocusRequest);
-                        audioFocusRequest = null;
-                    }
+                    utteranceEnded();
                     sendEvent("tts-error", utteranceId);
                 }
 
                 @Override
                 public void onStop(String utteranceId, boolean interrupted) {
-                    if(ducking) {
-                        audioManager.abandonAudioFocusRequest(audioFocusRequest);
-                        audioFocusRequest = null;
-                    }
+                    utteranceEnded();
                     sendEvent("tts-cancel", utteranceId);
                 }
 
@@ -200,19 +198,25 @@ public class TextToSpeechModule extends ReactContextBaseJavaModule {
     public void speak(String utterance, ReadableMap params, Promise promise) {
         if(notReady(promise)) return;
 
-        if(ducking && audioFocusRequest == null) {
-            // Request audio focus for playback
-            audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                    .setAudioAttributes(audioAttributes)
-                    .setAcceptsDelayedFocusGain(false)
-                    .build();
+        synchronized(focusLock) {
+            if(ducking && audioFocusRequest == null) {
+                // Request audio focus for playback
+                AudioFocusRequest request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(audioAttributes)
+                        .setAcceptsDelayedFocusGain(false)
+                        .build();
 
-            int requestStatus = audioManager.requestAudioFocus(audioFocusRequest);
+                int requestStatus = audioManager.requestAudioFocus(request);
 
-            if(requestStatus != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                promise.reject("request_focus_failed", "Android AudioManager error, failed to request audio focus");
-                return;
+                if(requestStatus != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    // Not kept: a kept request would stop later utterances from asking again
+                    promise.reject("request_focus_failed", "Android AudioManager error, failed to request audio focus");
+                    return;
+                }
+                audioFocusRequest = request;
             }
+            // Counted before speaking, as the engine may end the utterance before speak() returns
+            pendingUtterances++;
         }
 
         String utteranceId = Integer.toString(utterance.hashCode());
@@ -221,6 +225,8 @@ public class TextToSpeechModule extends ReactContextBaseJavaModule {
         if(speakResult == TextToSpeech.SUCCESS) {
             promise.resolve(utteranceId);
         } else {
+            // The engine never queued it, so no callback will end it and give the focus back
+            utteranceEnded();
             resolvePromiseWithStatusCode(speakResult, promise);
         }
     }
@@ -401,8 +407,40 @@ public class TextToSpeechModule extends ReactContextBaseJavaModule {
         if(notReady(promise)) return;
 
         int result = tts.stop();
+        // stop() flushes the whole queue. Some engines don't report onStop for every flushed
+        // utterance, which would leave the count above 0 and the other audio ducked for good.
+        releaseAudioFocus();
         boolean resultValue = (result == TextToSpeech.SUCCESS) ? Boolean.TRUE : Boolean.FALSE;
         promise.resolve(resultValue);
+    }
+
+    /** One queued utterance ended (done, error, stopped or never queued) */
+    private void utteranceEnded() {
+        synchronized(focusLock) {
+            if(pendingUtterances > 0) {
+                pendingUtterances--;
+            }
+            if(pendingUtterances == 0) {
+                abandonAudioFocus();
+            }
+        }
+    }
+
+    /** Gives the focus back right away, whatever is still queued */
+    private void releaseAudioFocus() {
+        synchronized(focusLock) {
+            pendingUtterances = 0;
+            abandonAudioFocus();
+        }
+    }
+
+    // Callers hold focusLock. Not gated on `ducking`: focus taken while ducking was on must still
+    // be given back after setDucking(false).
+    private void abandonAudioFocus() {
+        if(audioFocusRequest != null) {
+            audioManager.abandonAudioFocusRequest(audioFocusRequest);
+            audioFocusRequest = null;
+        }
     }
 
     @ReactMethod
@@ -442,6 +480,8 @@ public class TextToSpeechModule extends ReactContextBaseJavaModule {
             tts.stop();
             tts.shutdown();
         }
+        // A shut-down engine calls back nothing more
+        releaseAudioFocus();
     }
 
     private void startActivity(Intent intent) {
