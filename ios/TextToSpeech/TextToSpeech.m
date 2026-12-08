@@ -10,6 +10,7 @@
 #import <React/RCTEventDispatcher.h>
 #import <React/RCTLog.h>
 #import <os/log.h>
+#import <QuartzCore/QuartzCore.h>
 
 #import "TextToSpeech.h"
 
@@ -47,6 +48,10 @@ static os_log_t TtsLog(void)
     NSMutableSet<NSNumber *> *_speakingUtterances;
     BOOL _owesDeactivation;
     NSUInteger _sessionGeneration;
+    // Rendered (never played) by the synthesizer once a default voice is set, so its first real
+    // utterance doesn't wait seconds for the voice. Its delegate callbacks are ignored.
+    AVSpeechUtterance *_warmUpUtterance;
+    NSString *_warmedUpVoiceId;
 }
 
 @synthesize bridge = _bridge;
@@ -82,9 +87,31 @@ RCT_EXPORT_MODULE()
         _owesDeactivation = NO;
         _sessionGeneration = 0;
         _sharedInstance = self;
+        [self observeRouteLoss];
     }
 
     return self;
+}
+
+// When the output goes away mid-utterance (CarPlay or headphones disconnected), the synthesizer
+// stalls without a callback and speaks the rest once audio returns, seconds later. Drop the
+// utterance instead: a late navigation instruction is wrong, and stopping reports didCancel.
+-(void)observeRouteLoss
+{
+    [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioSessionRouteChangeNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        NSUInteger reason = [note.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+        if (reason != AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
+            return;
+        }
+        if (!self.synthesizer.isSpeaking && !self.synthesizer.isPaused) {
+            return;
+        }
+        BOOL stopped = [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+        os_log(TtsLog(), "route lost while speaking: stopped=%d", stopped);
+    }];
 }
 
 + (bool)requiresMainQueueSetup
@@ -148,11 +175,11 @@ RCT_EXPORT_METHOD(speak:(NSString *)text
     resolve([NSNumber numberWithUnsignedLong:utterance.hash]);
 }
 
-RCT_EXPORT_METHOD(stop:(bool *)onWordBoundary resolve:(RCTPromiseResolveBlock)resolve reject:(__unused RCTPromiseRejectBlock)reject)
+RCT_EXPORT_METHOD(stop:(BOOL)onWordBoundary resolve:(RCTPromiseResolveBlock)resolve reject:(__unused RCTPromiseRejectBlock)reject)
 {
     AVSpeechBoundary boundary;
 
-    if(onWordBoundary != NULL && onWordBoundary) {
+    if(onWordBoundary) {
         boundary = AVSpeechBoundaryWord;
     } else {
         boundary = AVSpeechBoundaryImmediate;
@@ -163,11 +190,11 @@ RCT_EXPORT_METHOD(stop:(bool *)onWordBoundary resolve:(RCTPromiseResolveBlock)re
     resolve([NSNumber numberWithBool:stopped]);
 }
 
-RCT_EXPORT_METHOD(pause:(bool *)onWordBoundary resolve:(RCTPromiseResolveBlock)resolve reject:(__unused RCTPromiseRejectBlock)reject)
+RCT_EXPORT_METHOD(pause:(BOOL)onWordBoundary resolve:(RCTPromiseResolveBlock)resolve reject:(__unused RCTPromiseRejectBlock)reject)
 {
     AVSpeechBoundary boundary;
 
-    if(onWordBoundary != NULL && onWordBoundary) {
+    if(onWordBoundary) {
         boundary = AVSpeechBoundaryWord;
     } else {
         boundary = AVSpeechBoundaryImmediate;
@@ -217,6 +244,32 @@ RCT_EXPORT_METHOD(setDefaultLanguage:(NSString *)language
     }
 }
 
+// Loads the voice by rendering a word to buffers, never to the speaker: no audio session change,
+// so other audio isn't ducked. Premium voices otherwise take seconds before their first word.
+// Has to run on the synthesizer that speaks: warming up another one doesn't help it.
+-(void)warmUpVoice:(AVSpeechSynthesisVoice *)voice
+{
+    if (@available(iOS 13.0, *)) {
+        if ([voice.identifier isEqualToString:_warmedUpVoiceId]) {
+            return;
+        }
+        _warmedUpVoiceId = voice.identifier;
+
+        AVSpeechUtterance *utterance = [[AVSpeechUtterance alloc] initWithString:@"ok"];
+        utterance.voice = voice;
+        _warmUpUtterance = utterance;
+        CFTimeInterval started = CACurrentMediaTime();
+        __block BOOL logged = NO;
+        [self.synthesizer writeUtterance:utterance toBufferCallback:^(AVAudioBuffer *buffer) {
+            if (!logged) {
+                logged = YES;
+                os_log(TtsLog(), "warm-up of %{public}@ took %.0f ms", voice.identifier,
+                       (CACurrentMediaTime() - started) * 1000);
+            }
+        }];
+    }
+}
+
 RCT_EXPORT_METHOD(setDefaultVoice:(NSString *)identifier
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
@@ -225,6 +278,7 @@ RCT_EXPORT_METHOD(setDefaultVoice:(NSString *)identifier
 
     if(voice) {
         _defaultVoice = voice;
+        [self warmUpVoice:voice];
         resolve(@"success");
     } else {
         reject(@"not_found", @"Voice not found", nil);
@@ -375,6 +429,9 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
 
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didStartSpeechUtterance:(AVSpeechUtterance *)utterance
 {
+    if (utterance == _warmUpUtterance) {
+        return;
+    }
     [self utteranceStarted:utterance];
 
     [self sendEventWithName:@"tts-start" body:@{@"utteranceId":[NSNumber numberWithUnsignedLong:utterance.hash]}];
@@ -382,6 +439,9 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
 
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance
 {
+    if (utterance == _warmUpUtterance) {
+        return;
+    }
     [self utteranceEnded:utterance];
 
     [self sendEventWithName:@"tts-finish" body:@{@"utteranceId":[NSNumber numberWithUnsignedLong:utterance.hash]}];
@@ -389,6 +449,9 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
 
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didPauseSpeechUtterance:(AVSpeechUtterance *)utterance
 {
+    if (utterance == _warmUpUtterance) {
+        return;
+    }
     [self utteranceEnded:utterance];
 
     [self sendEventWithName:@"tts-pause" body:@{@"utteranceId":[NSNumber numberWithUnsignedLong:utterance.hash]}];
@@ -396,6 +459,9 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
 
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didContinueSpeechUtterance:(AVSpeechUtterance *)utterance
 {
+    if (utterance == _warmUpUtterance) {
+        return;
+    }
     [self utteranceStarted:utterance];
 
     [self sendEventWithName:@"tts-resume" body:@{@"utteranceId":[NSNumber numberWithUnsignedLong:utterance.hash]}];
@@ -403,6 +469,9 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
 
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer willSpeakRangeOfSpeechString:(NSRange)characterRange utterance:(AVSpeechUtterance *)utterance
 {
+    if (utterance == _warmUpUtterance) {
+        return;
+    }
     [self sendEventWithName:@"tts-progress"
                        body:@{@"location": [NSNumber numberWithUnsignedLong:characterRange.location],
                               @"length": [NSNumber numberWithUnsignedLong:characterRange.length],
@@ -411,6 +480,9 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
 
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didCancelSpeechUtterance:(AVSpeechUtterance *)utterance
 {
+    if (utterance == _warmUpUtterance) {
+        return;
+    }
     [self utteranceEnded:utterance];
 
     [self sendEventWithName:@"tts-cancel" body:@{@"utteranceId":[NSNumber numberWithUnsignedLong:utterance.hash]}];
