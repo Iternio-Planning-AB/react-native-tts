@@ -20,9 +20,11 @@ static TextToSpeech *_sharedInstance = nil;
 // this step, as deactivating fails while audio still runs.
 static const NSTimeInterval kDeactivateDelay = 0.2;
 static const NSUInteger kDeactivateAttempts = 5;
-// After that, keep retrying at this pace rather than giving up, which would leave the other
-// audio ducked until the next utterance
+// After that, keep retrying at this pace for a while, but not forever: a late retry could
+// deactivate the shared session under another in-app audio user that has just taken it. The
+// next utterance that ends tries again.
 static const NSTimeInterval kDeactivateSlowRetry = 2.0;
+static const NSUInteger kDeactivateMaxAttempts = 15;
 
 @implementation TextToSpeech {
     NSString * _ignoreSilentSwitch;
@@ -356,9 +358,10 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
             self->_owesDeactivation = NO;
             return;
         }
-        // Usually "busy": the synthesizer's (or another in-app player's) audio still runs.
-        // Never give up, as that would leave the other audio ducked.
-        [self scheduleDeactivationAttempt:attempt + 1 generation:generation];
+        // Usually "busy": the synthesizer's (or another in-app player's) audio still runs
+        if (attempt < kDeactivateMaxAttempts) {
+            [self scheduleDeactivationAttempt:attempt + 1 generation:generation];
+        }
     });
 }
 
