@@ -208,7 +208,8 @@ class Tts extends NativeEventEmitter {
 
   stop(onWordBoundary?: boolean): Promise<boolean> {
     if (Platform.OS === 'ios') {
-      return TextToSpeech.stop(onWordBoundary);
+      // Always a boolean: the native BOOL argument rejects undefined in debug builds
+      return TextToSpeech.stop(onWordBoundary === true);
     } else {
       return TextToSpeech.stop();
     }
@@ -216,7 +217,7 @@ class Tts extends NativeEventEmitter {
 
   pause(onWordBoundary?: boolean): Promise<boolean> {
     if (Platform.OS === 'ios') {
-      return TextToSpeech.pause(onWordBoundary);
+      return TextToSpeech.pause(onWordBoundary === true);
     }
     return Promise.resolve(false);
   }

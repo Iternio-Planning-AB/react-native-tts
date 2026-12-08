@@ -15,8 +15,31 @@
 // Singleton instance for New Architecture compatibility
 static TextToSpeech *_sharedInstance = nil;
 
+// How long after the last utterance the session is deactivated: lets the synthesizer's audio
+// drain, and keeps the other audio ducked between back-to-back utterances. Retries back off by
+// this step, as deactivating fails while audio still runs.
+static const NSTimeInterval kDeactivateDelay = 0.2;
+static const NSUInteger kDeactivateAttempts = 5;
+// After that, keep retrying at this pace for a while, but not forever: a late retry could
+// deactivate the shared session under another in-app audio user that has just taken it. The
+// next utterance that ends tries again.
+static const NSTimeInterval kDeactivateSlowRetry = 2.0;
+static const NSUInteger kDeactivateMaxAttempts = 15;
+
 @implementation TextToSpeech {
     NSString * _ignoreSilentSwitch;
+    // Activation and deactivation run here, one after the other, in the order the synthesizer
+    // reported start and end. On a concurrent queue a quick start/end pair could run end first,
+    // leaving the session active and the other audio ducked with nothing speaking.
+    dispatch_queue_t _audioSessionQueue;
+    // Only touched on _audioSessionQueue
+    NSMutableSet<NSNumber *> *_speakingUtterances;
+    BOOL _owesDeactivation;
+    NSUInteger _sessionGeneration;
+    // Rendered (never played) by the synthesizer once a default voice is set, so its first real
+    // utterance doesn't wait seconds for the voice. Its delegate callbacks are ignored.
+    AVSpeechUtterance *_warmUpUtterance;
+    NSString *_warmedUpVoiceId;
 }
 
 @synthesize bridge = _bridge;
@@ -47,10 +70,35 @@ RCT_EXPORT_MODULE()
         _synthesizer.delegate = self;
         _ducking = false;
         _ignoreSilentSwitch = @"inherit"; // inherit, ignore, obey
+        _audioSessionQueue = dispatch_queue_create("net.no_mad.tts.audiosession", DISPATCH_QUEUE_SERIAL);
+        _speakingUtterances = [NSMutableSet new];
+        _owesDeactivation = NO;
+        _sessionGeneration = 0;
         _sharedInstance = self;
+        [self observeRouteLoss];
     }
 
     return self;
+}
+
+// When the output goes away mid-utterance (CarPlay or headphones disconnected), the synthesizer
+// stalls without a callback and speaks the rest once audio returns, seconds later. Drop the
+// utterance instead: a late navigation instruction is wrong, and stopping reports didCancel.
+-(void)observeRouteLoss
+{
+    [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioSessionRouteChangeNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        NSUInteger reason = [note.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+        if (reason != AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
+            return;
+        }
+        if (!self.synthesizer.isSpeaking && !self.synthesizer.isPaused) {
+            return;
+        }
+        [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+    }];
 }
 
 + (bool)requiresMainQueueSetup
@@ -114,11 +162,11 @@ RCT_EXPORT_METHOD(speak:(NSString *)text
     resolve([NSNumber numberWithUnsignedLong:utterance.hash]);
 }
 
-RCT_EXPORT_METHOD(stop:(bool *)onWordBoundary resolve:(RCTPromiseResolveBlock)resolve reject:(__unused RCTPromiseRejectBlock)reject)
+RCT_EXPORT_METHOD(stop:(BOOL)onWordBoundary resolve:(RCTPromiseResolveBlock)resolve reject:(__unused RCTPromiseRejectBlock)reject)
 {
     AVSpeechBoundary boundary;
 
-    if(onWordBoundary != NULL && onWordBoundary) {
+    if(onWordBoundary) {
         boundary = AVSpeechBoundaryWord;
     } else {
         boundary = AVSpeechBoundaryImmediate;
@@ -129,11 +177,11 @@ RCT_EXPORT_METHOD(stop:(bool *)onWordBoundary resolve:(RCTPromiseResolveBlock)re
     resolve([NSNumber numberWithBool:stopped]);
 }
 
-RCT_EXPORT_METHOD(pause:(bool *)onWordBoundary resolve:(RCTPromiseResolveBlock)resolve reject:(__unused RCTPromiseRejectBlock)reject)
+RCT_EXPORT_METHOD(pause:(BOOL)onWordBoundary resolve:(RCTPromiseResolveBlock)resolve reject:(__unused RCTPromiseRejectBlock)reject)
 {
     AVSpeechBoundary boundary;
 
-    if(onWordBoundary != NULL && onWordBoundary) {
+    if(onWordBoundary) {
         boundary = AVSpeechBoundaryWord;
     } else {
         boundary = AVSpeechBoundaryImmediate;
@@ -183,6 +231,25 @@ RCT_EXPORT_METHOD(setDefaultLanguage:(NSString *)language
     }
 }
 
+// Loads the voice by rendering a word to buffers, never to the speaker: no audio session change,
+// so other audio isn't ducked. Premium voices otherwise take seconds before their first word.
+// Has to run on the synthesizer that speaks: warming up another one doesn't help it.
+-(void)warmUpVoice:(AVSpeechSynthesisVoice *)voice
+{
+    if (@available(iOS 13.0, *)) {
+        if ([voice.identifier isEqualToString:_warmedUpVoiceId]) {
+            return;
+        }
+        _warmedUpVoiceId = voice.identifier;
+
+        AVSpeechUtterance *utterance = [[AVSpeechUtterance alloc] initWithString:@"ok"];
+        utterance.voice = voice;
+        _warmUpUtterance = utterance;
+        // The buffers are discarded: only loading the voice matters
+        [self.synthesizer writeUtterance:utterance toBufferCallback:^(AVAudioBuffer *buffer) {}];
+    }
+}
+
 RCT_EXPORT_METHOD(setDefaultVoice:(NSString *)identifier
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
@@ -191,6 +258,7 @@ RCT_EXPORT_METHOD(setDefaultVoice:(NSString *)identifier
 
     if(voice) {
         _defaultVoice = voice;
+        [self warmUpVoice:voice];
         resolve(@"success");
     } else {
         reject(@"not_found", @"Voice not found", nil);
@@ -271,52 +339,105 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
     resolve(voices);
 }
 
+// Runs on _audioSessionQueue
+-(void)scheduleDeactivationAttempt:(NSUInteger)attempt generation:(NSUInteger)generation
+{
+    NSTimeInterval delay = attempt <= kDeactivateAttempts ? kDeactivateDelay * attempt : kDeactivateSlowRetry;
+    dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC));
+    dispatch_after(when, _audioSessionQueue, ^{
+        // A later start (or end) superseded this one
+        if (generation != self->_sessionGeneration || !self->_owesDeactivation) {
+            return;
+        }
+
+        BOOL deactivated = [[AVAudioSession sharedInstance]
+                            setActive:NO
+                            withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                            error:nil];
+        if (deactivated) {
+            self->_owesDeactivation = NO;
+            return;
+        }
+        // Usually "busy": the synthesizer's (or another in-app player's) audio still runs
+        if (attempt < kDeactivateMaxAttempts) {
+            [self scheduleDeactivationAttempt:attempt + 1 generation:generation];
+        }
+    });
+}
+
+-(void)utteranceStarted:(AVSpeechUtterance *)utterance
+{
+    NSNumber *key = [NSNumber numberWithUnsignedLong:utterance.hash];
+    bool ducking = _ducking;
+    dispatch_async(_audioSessionQueue, ^{
+        [self->_speakingUtterances addObject:key];
+        // Cancels a deactivation still pending from the previous utterance
+        self->_sessionGeneration++;
+
+        if (ducking) {
+            [[AVAudioSession sharedInstance] setActive:YES error:nil];
+            // Owed even if this failed: the synthesizer activates the session on its own
+            self->_owesDeactivation = YES;
+        }
+    });
+}
+
+-(void)utteranceEnded:(AVSpeechUtterance *)utterance
+{
+    NSNumber *key = [NSNumber numberWithUnsignedLong:utterance.hash];
+    dispatch_async(_audioSessionQueue, ^{
+        [self->_speakingUtterances removeObject:key];
+        if (self->_speakingUtterances.count == 0 && self->_owesDeactivation) {
+            [self scheduleDeactivationAttempt:1 generation:++self->_sessionGeneration];
+        }
+    });
+}
+
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didStartSpeechUtterance:(AVSpeechUtterance *)utterance
 {
-    if(_ducking) {
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            [[AVAudioSession sharedInstance] setActive:true error:nil];
-        });
+    if (utterance == _warmUpUtterance) {
+        return;
     }
+    [self utteranceStarted:utterance];
 
     [self sendEventWithName:@"tts-start" body:@{@"utteranceId":[NSNumber numberWithUnsignedLong:utterance.hash]}];
 }
 
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance
 {
-    if(_ducking) {
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            [[AVAudioSession sharedInstance] setActive:false error:nil];
-        });
+    if (utterance == _warmUpUtterance) {
+        return;
     }
+    [self utteranceEnded:utterance];
 
     [self sendEventWithName:@"tts-finish" body:@{@"utteranceId":[NSNumber numberWithUnsignedLong:utterance.hash]}];
 }
 
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didPauseSpeechUtterance:(AVSpeechUtterance *)utterance
 {
-    if(_ducking) {
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            [[AVAudioSession sharedInstance] setActive:false error:nil];
-        });
+    if (utterance == _warmUpUtterance) {
+        return;
     }
+    [self utteranceEnded:utterance];
 
     [self sendEventWithName:@"tts-pause" body:@{@"utteranceId":[NSNumber numberWithUnsignedLong:utterance.hash]}];
 }
 
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didContinueSpeechUtterance:(AVSpeechUtterance *)utterance
 {
-    if(_ducking) {
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            [[AVAudioSession sharedInstance] setActive:true error:nil];
-        });
+    if (utterance == _warmUpUtterance) {
+        return;
     }
+    [self utteranceStarted:utterance];
 
     [self sendEventWithName:@"tts-resume" body:@{@"utteranceId":[NSNumber numberWithUnsignedLong:utterance.hash]}];
 }
 
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer willSpeakRangeOfSpeechString:(NSRange)characterRange utterance:(AVSpeechUtterance *)utterance
 {
+    if (utterance == _warmUpUtterance) {
+        return;
+    }
     [self sendEventWithName:@"tts-progress"
                        body:@{@"location": [NSNumber numberWithUnsignedLong:characterRange.location],
                               @"length": [NSNumber numberWithUnsignedLong:characterRange.length],
@@ -325,11 +446,10 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
 
 -(void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didCancelSpeechUtterance:(AVSpeechUtterance *)utterance
 {
-    if(_ducking) {
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            [[AVAudioSession sharedInstance] setActive:false error:nil];
-        });
+    if (utterance == _warmUpUtterance) {
+        return;
     }
+    [self utteranceEnded:utterance];
 
     [self sendEventWithName:@"tts-cancel" body:@{@"utteranceId":[NSNumber numberWithUnsignedLong:utterance.hash]}];
 }
