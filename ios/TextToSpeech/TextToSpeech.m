@@ -9,8 +9,6 @@
 #import <React/RCTBridge.h>
 #import <React/RCTEventDispatcher.h>
 #import <React/RCTLog.h>
-#import <os/log.h>
-#import <QuartzCore/QuartzCore.h>
 
 #import "TextToSpeech.h"
 
@@ -25,18 +23,6 @@ static const NSUInteger kDeactivateAttempts = 5;
 // After that, keep retrying at this pace rather than giving up, which would leave the other
 // audio ducked until the next utterance
 static const NSTimeInterval kDeactivateSlowRetry = 2.0;
-
-// os_log rather than RCTLog, which drops warnings in release builds. Read with Console.app or
-// `log stream --predicate 'subsystem == "net.no_mad.tts"'`.
-static os_log_t TtsLog(void)
-{
-    static os_log_t log;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        log = os_log_create("net.no_mad.tts", "audiosession");
-    });
-    return log;
-}
 
 @implementation TextToSpeech {
     NSString * _ignoreSilentSwitch;
@@ -109,8 +95,7 @@ RCT_EXPORT_MODULE()
         if (!self.synthesizer.isSpeaking && !self.synthesizer.isPaused) {
             return;
         }
-        BOOL stopped = [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-        os_log(TtsLog(), "route lost while speaking: stopped=%d", stopped);
+        [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     }];
 }
 
@@ -258,15 +243,8 @@ RCT_EXPORT_METHOD(setDefaultLanguage:(NSString *)language
         AVSpeechUtterance *utterance = [[AVSpeechUtterance alloc] initWithString:@"ok"];
         utterance.voice = voice;
         _warmUpUtterance = utterance;
-        CFTimeInterval started = CACurrentMediaTime();
-        __block BOOL logged = NO;
-        [self.synthesizer writeUtterance:utterance toBufferCallback:^(AVAudioBuffer *buffer) {
-            if (!logged) {
-                logged = YES;
-                os_log(TtsLog(), "warm-up of %{public}@ took %.0f ms", voice.identifier,
-                       (CACurrentMediaTime() - started) * 1000);
-            }
-        }];
+        // The buffers are discarded: only loading the voice matters
+        [self.synthesizer writeUtterance:utterance toBufferCallback:^(AVAudioBuffer *buffer) {}];
     }
 }
 
@@ -370,21 +348,13 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
             return;
         }
 
-        NSError *error = nil;
         BOOL deactivated = [[AVAudioSession sharedInstance]
                             setActive:NO
                             withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
-                            error:&error];
-        os_log(TtsLog(), "deactivate attempt %lu: %{public}s error=%ld speaking=%d",
-               (unsigned long)attempt, deactivated ? "ok" : "failed", (long)error.code,
-               self.synthesizer.isSpeaking);
+                            error:nil];
         if (deactivated) {
             self->_owesDeactivation = NO;
             return;
-        }
-        if (attempt == kDeactivateAttempts) {
-            os_log_error(TtsLog(), "could not deactivate after %lu attempts, retrying slowly: %{public}@",
-                         (unsigned long)attempt, error);
         }
         // Usually "busy": the synthesizer's (or another in-app player's) audio still runs.
         // Never give up, as that would leave the other audio ducked.
@@ -402,14 +372,9 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
         self->_sessionGeneration++;
 
         if (ducking) {
-            NSError *error = nil;
-            BOOL activated = [[AVAudioSession sharedInstance] setActive:YES error:&error];
-            os_log(TtsLog(), "start %{public}@ activate=%{public}s error=%ld",
-                   key, activated ? "ok" : "failed", (long)error.code);
+            [[AVAudioSession sharedInstance] setActive:YES error:nil];
             // Owed even if this failed: the synthesizer activates the session on its own
             self->_owesDeactivation = YES;
-        } else {
-            os_log(TtsLog(), "start %{public}@ (no ducking)", key);
         }
     });
 }
@@ -419,8 +384,6 @@ RCT_EXPORT_METHOD(voices:(RCTPromiseResolveBlock)resolve
     NSNumber *key = [NSNumber numberWithUnsignedLong:utterance.hash];
     dispatch_async(_audioSessionQueue, ^{
         [self->_speakingUtterances removeObject:key];
-        os_log(TtsLog(), "end %{public}@ remaining=%lu owesDeactivation=%d",
-               key, (unsigned long)self->_speakingUtterances.count, self->_owesDeactivation);
         if (self->_speakingUtterances.count == 0 && self->_owesDeactivation) {
             [self scheduleDeactivationAttempt:1 generation:++self->_sessionGeneration];
         }
